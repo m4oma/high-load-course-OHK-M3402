@@ -21,9 +21,29 @@ class PaymentPriorityQueueTest {
     }
 
     @Test
+    fun `tasks become urgent while queued and the earliest latest start wins`() {
+        var now = 4_999L
+        val q = PaymentPriorityQueue(4, urgentWindowMillis = 2_000, clock = { now })
+        val firstToExpire = task(100, 7_000, 1)
+        val nextToExpire = task(400, 7_300, 2)
+        val mostExpensive = task(500, 15_000, 3)
+        q.offer(firstToExpire)
+        q.offer(nextToExpire)
+        q.offer(mostExpensive)
+
+        assertSame(mostExpensive, q.peek())
+        now = 5_000
+        assertSame(firstToExpire, q.peek())
+        now = 5_500
+        assertSame(firstToExpire, q.poll())
+        assertSame(nextToExpire, q.poll())
+        assertSame(mostExpensive, q.poll())
+    }
+
+    @Test
     fun `eligibility expires exactly at latest start and is reevaluated while queued`() {
         var now = 9_000L
-        val q = PaymentPriorityQueue(4, clock = { now })
+        val q = PaymentPriorityQueue(4, urgentWindowMillis = 2_000, clock = { now })
         val old = task(1000, 10_000, 1)
         val fresh = task(100, 20_000, 2)
         q.offer(old); q.offer(fresh)

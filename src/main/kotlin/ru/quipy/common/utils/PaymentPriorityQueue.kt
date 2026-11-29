@@ -13,17 +13,26 @@ class PaymentTask(val amount: Int, val latestStart: Long, val sequence: Long,
 
 class PaymentPriorityQueue(
     private val capacity: Int,
+    private val urgentWindowMillis: Long = 0,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : AbstractQueue<Runnable>(), BlockingQueue<Runnable> {
     private val lock = ReentrantLock()
     private val available = lock.newCondition()
     private val space = lock.newCondition()
     private val tasks = ArrayList<PaymentTask>()
-    init { require(capacity > 0) }
+    init {
+        require(capacity > 0)
+        require(urgentWindowMillis >= 0)
+    }
 
     private fun best(): PaymentTask? {
         val now = clock()
         val eligible = tasks.filter { now < it.latestStart }
+        val urgent = eligible.asSequence()
+            .filter { it.latestStart - now <= urgentWindowMillis }
+            .minWithOrNull(compareBy<PaymentTask> { it.latestStart }.thenByDescending { it.amount }.thenBy { it.sequence })
+        if (urgent != null) return urgent
+
         return eligible.maxWithOrNull(compareBy<PaymentTask> { it.amount }.thenBy { it.sequence })
             ?: tasks.maxByOrNull { it.sequence }
     }
