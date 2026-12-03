@@ -23,6 +23,7 @@ class OrderPayer(
     private val paymentService: PaymentService,
     @Value("\${payment.queue.capacity:110}") queueCapacity: Int,
     @Value("\${payment.admission.max-in-flight:300}") maxInFlight: Int,
+    @Value("\${payment.queue.urgent-window-ms}") urgentWindowMillis: Long,
 ) {
 
     companion object {
@@ -32,7 +33,10 @@ class OrderPayer(
     @Autowired
     private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
 
-    init { require(maxInFlight > 0) }
+    init {
+        require(queueCapacity > 0)
+        require(maxInFlight > 0)
+    }
 
     private val workers = paymentService.workerCount()
 
@@ -46,7 +50,7 @@ class OrderPayer(
         workers,
         30L,
         TimeUnit.SECONDS,
-        PaymentPriorityQueue(queueCapacity),
+        PaymentPriorityQueue(maxOf(queueCapacity, maxInFlight), urgentWindowMillis = urgentWindowMillis),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     )
