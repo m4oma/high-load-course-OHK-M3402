@@ -4,10 +4,11 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
+import java.io.IOException
 import java.io.InterruptedIOException
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.TimeUnit.MILLISECONDS
-import java.util.concurrent.TimeUnit.NANOSECONDS
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -16,10 +17,15 @@ import ru.quipy.common.utils.OngoingWindow
 import ru.quipy.common.utils.PacedRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
+import java.net.BindException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.NANOSECONDS
+import java.util.concurrent.TimeUnit.MINUTES
+import java.util.concurrent.atomic.AtomicInteger
 
 
 // Advice: always treat time as a Duration
@@ -32,11 +38,12 @@ class PaymentExternalSystemAdapterImpl(
     private val maxAttempts: Int,
     private val retryDelayMillis: Long,
     private val resultPersistenceReserveMillis: Long,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .retryOnConnectionFailure(false).readTimeout(Duration.ZERO).build(),
+    private val client: OkHttpClient = newClient(),
     private val providerTimeoutCapMillis: Long = 0,
     private val localTimeoutRetry: Boolean = false,
     localTimeoutRetryHosts: Set<String> = emptySet(),
+    sendRateCap: Int = 0,
+    pacingSpinTail: Duration = Duration.ZERO,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
@@ -45,6 +52,15 @@ class PaymentExternalSystemAdapterImpl(
         val emptyBody = RequestBody.create(null, ByteArray(0))
         val mapper = ObjectMapper().registerKotlinModule()
         private const val PROVIDER_RESPONSE_RESERVE_MILLIS = 100L
+
+        internal fun newClient(maxIdleConnections: Int = 5): OkHttpClient {
+            require(maxIdleConnections >= 0) { "Provider idle connection limit must be non-negative" }
+            return OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(maxIdleConnections, 5, MINUTES))
+                .retryOnConnectionFailure(false)
+                .readTimeout(Duration.ZERO)
+                .build()
+        }
     }
 
     private class DispatchDeadlineExceeded : java.io.IOException("Payment dispatch deadline exceeded")
@@ -53,14 +69,16 @@ class PaymentExternalSystemAdapterImpl(
     private val accountName = properties.accountName
     private val requestAverageProcessingTime = properties.averageProcessingTime
     private val rateLimitPerSec = properties.rateLimitPerSec
+    private val effectiveSendRate = if (sendRateCap > 0) minOf(rateLimitPerSec, sendRateCap) else rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    private val rateLimiter = PacedRateLimiter(rateLimitPerSec.toLong(), Duration.ofSeconds(1))
+    private val rateLimiter = PacedRateLimiter(effectiveSendRate.toLong(), Duration.ofSeconds(1), pacingSpinTail)
     private val ongoingWindow = OngoingWindow(parallelRequests)
 
     private val tags = arrayOf("service", serviceName, "account", accountName)
     private val inFlight = AtomicInteger()
     private val httpTimer = meterRegistry.timer("payment.provider.duration", *tags)
+    private val permitToHeadersTimer = meterRegistry.timer("payment.provider.permit.to.headers", *tags)
     private val successDuration = Timer.builder("payment.provider.success.duration")
         .tags(*tags).publishPercentileHistogram().register(meterRegistry)
     private val dispatchBudgets = listOf("success", "failure", "timeout", "provider_timeout", "unknown").associateWith { outcome ->
@@ -74,6 +92,7 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     init {
+        require(sendRateCap >= 0) { "Provider send rate cap must be non-negative" }
         require(maxAttempts > 0)
         require(retryDelayMillis >= 0)
         require(resultPersistenceReserveMillis >= 0)
@@ -121,7 +140,7 @@ class PaymentExternalSystemAdapterImpl(
     private fun performAttempt(
         paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, isRetry: Boolean
     ): Boolean {
-        logger.warn("[$accountName] Submitting payment request for payment $paymentId")
+        logger.debug("[$accountName] Submitting payment request for payment $paymentId")
 
         val transactionId = UUID.randomUUID()
 
@@ -144,14 +163,12 @@ class PaymentExternalSystemAdapterImpl(
                 it.logSubmission(acquired, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
             }
             
-            logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
+            logger.debug("[$accountName] Submit: $paymentId , txId: $transactionId")
             
             if (!acquired) {
                 recordWait(paymentStartedAt, "discarded")
                 count("expired_before_send")
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = "Outdated payment")
-                }
+                recordProcessing(paymentId, false, now(), transactionId, "Outdated payment")
                 return false
             }
 
@@ -166,7 +183,11 @@ class PaymentExternalSystemAdapterImpl(
             var callBudget = 0L
             var httpOutcome = "unknown"
             var providerTimedOut = false
-            val dispatchClient = client.newBuilder().addNetworkInterceptor { chain ->
+            val dispatchClient = client.newBuilder().eventListener(object : EventListener() {
+                override fun requestHeadersStart(call: Call) {
+                    httpStarted?.let { permitToHeadersTimer.record(System.nanoTime() - it, NANOSECONDS) }
+                }
+            }).addNetworkInterceptor { chain ->
                 val rateAcquired = rateLimiter.tickBlocking(Duration.ofMillis(latestStart - now()))
                 if (!rateAcquired || now() >= latestStart) throw DispatchDeadlineExceeded()
                 val started = System.nanoTime()
@@ -236,9 +257,7 @@ class PaymentExternalSystemAdapterImpl(
             if (providerTimedOut) {
                 logger.warn("[$accountName] Provider reported timeout for payment $paymentId, txId: $transactionId")
                 count("provider_error_unknown")
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, processedAt, transactionId, reason = "Provider timeout. Payment outcome unknown.")
-                }
+                recordProcessing(paymentId, false, processedAt, transactionId, "Provider timeout. Payment outcome unknown.")
                 return localTimeoutRetry && !isRetry && !body.result && body.message == "Timeout" &&
                     body.transactionId == transactionId.toString() && body.paymentId == paymentId.toString() &&
                     deadline - now() - retryDelayMillis - resultPersistenceReserveMillis -
@@ -248,9 +267,7 @@ class PaymentExternalSystemAdapterImpl(
             count(if (body.result) {
                 if (processedAt > deadline) "success_after_deadline" else "success_on_time"
             } else "provider_failure")
-            paymentESService.update(paymentId) {
-                it.logProcessing(body.result, processedAt, transactionId, reason = body.message)
-            }
+            recordProcessing(paymentId, body.result, processedAt, transactionId, body.message)
             return !body.result && body.message?.trim()?.equals("Temporary error", ignoreCase = true) == true
         } catch (e: Exception) {
             if (providerStarted && !providerCompleted) count("provider_error_unknown")
@@ -258,23 +275,23 @@ class PaymentExternalSystemAdapterImpl(
                 is DispatchDeadlineExceeded -> {
                     recordWait(paymentStartedAt, "discarded")
                     count("expired_before_send")
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = "There is no time for payment")
-                    }
+                    recordProcessing(paymentId, false, now(), transactionId, "There is no time for payment")
                 }
                 is SocketTimeoutException -> {
                     logger.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId", e)
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = "Request timeout.")
-                    }
+                    recordProcessing(paymentId, false, now(), transactionId, "Request timeout.")
                 }
 
                 else -> {
                     logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
-
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = e.message)
+                    val reason = when {
+                        e is BindException -> "Could not open a payment connection."
+                        e is InterruptedIOException && e.message == "timeout" -> "Request timeout."
+                        e is IOException && providerStarted -> "Payment connection interrupted. Outcome unknown."
+                        e is IOException -> "Payment connection failed."
+                        else -> "Payment attempt failed."
                     }
+                    recordProcessing(paymentId, false, now(), transactionId, reason)
                 }
             }
         } finally {
@@ -283,7 +300,11 @@ class PaymentExternalSystemAdapterImpl(
         return false
     }
 
-    override fun ratePerSecond(): Int = rateLimitPerSec
+    private fun recordProcessing(paymentId: UUID, success: Boolean, processedAt: Long, transactionId: UUID, reason: String?) {
+        paymentESService.update(paymentId) { it.logProcessing(success, processedAt, transactionId, reason = reason) }
+    }
+
+    override fun ratePerSecond(): Int = effectiveSendRate
 
     override fun parallelCapacity(): Int = parallelRequests.coerceAtLeast(1)
 

@@ -15,7 +15,9 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.time.Duration
 import java.util.*
+import java.util.concurrent.TimeUnit
 
 
 @Configuration
@@ -65,6 +67,15 @@ class PaymentAccountsConfig {
                 val timeoutCapMillis = environment.getProperty(
                     "payment.provider.timeout-cap-millis.${it.accountName}", Long::class.java, 0L
                 )
+                val sendRateCap = environment.getProperty(
+                    "payment.provider.send-rate-cap.${it.accountName}", Int::class.java, 0
+                )
+                val maxIdleConnections = environment.getProperty(
+                    "payment.provider.max-idle-connections.${it.accountName}", Int::class.java, 5
+                )
+                val pacingSpinMicros = environment.getProperty(
+                    "payment.provider.pacing-spin-us.${it.accountName}", Long::class.java, 0L
+                )
                 PaymentExternalSystemAdapterImpl(
                     it,
                     paymentService,
@@ -74,12 +85,15 @@ class PaymentAccountsConfig {
                     maxAttempts,
                     retryDelayMillis,
                     resultPersistenceReserveMillis,
+                    client = PaymentExternalSystemAdapterImpl.newClient(maxIdleConnections),
                     providerTimeoutCapMillis = timeoutCapMillis,
                     localTimeoutRetry = timeoutCapMillis > 0 && environment.getProperty(
                         "payment.provider.local-timeout-retry", Boolean::class.java, false
                     ),
                     localTimeoutRetryHosts = environment.getProperty("payment.provider.local-timeout-retry-hosts", "")
-                        .split(',').map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
+                        .split(',').map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toSet(),
+                    sendRateCap = sendRateCap,
+                    pacingSpinTail = Duration.ofNanos(TimeUnit.MICROSECONDS.toNanos(pacingSpinMicros)),
                 )
             }
     }
