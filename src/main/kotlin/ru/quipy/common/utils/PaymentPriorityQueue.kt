@@ -20,6 +20,8 @@ class PaymentPriorityQueue(
     private val available = lock.newCondition()
     private val space = lock.newCondition()
     private val tasks = ArrayList<PaymentTask>()
+    private val continuations = ArrayDeque<Runnable>()
+    private val taskCount: Int get() = tasks.size + continuations.size
     init {
         require(capacity > 0)
         require(urgentWindowMillis >= 0)
@@ -38,23 +40,25 @@ class PaymentPriorityQueue(
     }
 
     private fun insert(task: Runnable) {
-        tasks.add(task as PaymentTask)
+        if (task is PaymentTask) tasks.add(task) else continuations.addLast(task)
         available.signal()
     }
 
-    private fun extract(): Runnable? = best()?.also { tasks.remove(it); space.signal() }
+    // Let admitted payments finish their database writes even when new payments are queued.
+    private fun extract(): Runnable? = (continuations.removeFirstOrNull() ?: best()?.also { tasks.remove(it) })
+        ?.also { space.signal() }
 
-    override val size: Int get() = lock.withLock { tasks.size }
+    override val size: Int get() = lock.withLock { taskCount }
 
-    override fun remainingCapacity(): Int = lock.withLock { capacity - tasks.size }
+    override fun remainingCapacity(): Int = lock.withLock { capacity - taskCount }
 
     override fun offer(element: Runnable): Boolean = lock.withLock {
-        if (tasks.size == capacity) false else { insert(element); true }
+        if (taskCount == capacity) false else { insert(element); true }
     }
 
     override fun put(element: Runnable) {
         lock.lockInterruptibly()
-        try { while (tasks.size == capacity) space.await(); insert(element) }
+        try { while (taskCount == capacity) space.await(); insert(element) }
         finally { lock.unlock() }
     }
 
@@ -62,7 +66,7 @@ class PaymentPriorityQueue(
         var remaining = unit.toNanos(timeout)
         lock.lockInterruptibly()
         try {
-            while (tasks.size == capacity) {
+            while (taskCount == capacity) {
                 if (remaining <= 0) return false
                 remaining = space.awaitNanos(remaining)
             }
@@ -72,7 +76,7 @@ class PaymentPriorityQueue(
 
     override fun take(): Runnable {
         lock.lockInterruptibly()
-        try { while (tasks.isEmpty()) available.await(); return extract()!! }
+        try { while (taskCount == 0) available.await(); return extract()!! }
         finally { lock.unlock() }
     }
 
@@ -80,7 +84,7 @@ class PaymentPriorityQueue(
         var remaining = unit.toNanos(timeout)
         lock.lockInterruptibly()
         try {
-            while (tasks.isEmpty()) {
+            while (taskCount == 0) {
                 if (remaining <= 0) return null
                 remaining = available.awaitNanos(remaining)
             }
@@ -90,14 +94,15 @@ class PaymentPriorityQueue(
 
     override fun poll(): Runnable? = lock.withLock { extract() }
 
-    override fun peek(): Runnable? = lock.withLock { best() }
+    override fun peek(): Runnable? = lock.withLock { continuations.firstOrNull() ?: best() }
     
     override fun remove(element: Runnable): Boolean = lock.withLock {
-        tasks.remove(element).also { if (it) space.signal() }
+        (if (element is PaymentTask) tasks.remove(element) else continuations.remove(element))
+            .also { if (it) space.signal() }
     }
     
     override fun iterator(): MutableIterator<Runnable> = lock.withLock {
-        val snapshot = tasks.toList().iterator()
+        val snapshot = (continuations + tasks).iterator()
         object : MutableIterator<Runnable> {
             private var current: Runnable? = null
             override fun hasNext() = snapshot.hasNext()
@@ -111,11 +116,10 @@ class PaymentPriorityQueue(
     override fun drainTo(target: MutableCollection<in Runnable>, maxElements: Int): Int = lock.withLock {
         require(target !== this)
         var count = 0
-        while (count < maxElements && tasks.isNotEmpty()) {
-            val task = best()!!
+        while (count < maxElements && taskCount > 0) {
+            val task = continuations.firstOrNull() ?: best()!!
             target.add(task)
-            tasks.remove(task)
-            space.signal()
+            remove(task)
             count++
         }
         count

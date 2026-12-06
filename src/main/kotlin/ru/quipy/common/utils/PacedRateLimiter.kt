@@ -1,32 +1,47 @@
 package ru.quipy.common.utils
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Duration
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit.NANOSECONDS
+import kotlin.coroutines.resume
 
-class PacedRateLimiter(rate: Long, window: Duration) {
-    init { require(rate > 0); require(!window.isNegative && !window.isZero) }
+class PacedRateLimiter(rate: Int, window: Duration, private val scheduler: ScheduledExecutorService) {
+    init {
+        require(rate > 0)
+        require(!window.isNegative && !window.isZero)
+    }
+
     private val interval = (window.toNanos() + rate - 1) / rate
-    private val lock = ReentrantLock(true)
+    private val mutex = Mutex()
     private var lastDispatch: Long? = null
 
-    fun tickBlocking(timeout: Duration): Boolean {
-        if (timeout.isNegative || timeout.isZero) return false
-        val started = System.nanoTime()
-        val budget = timeout.toNanos()
-        if (!lock.tryLock(budget, TimeUnit.NANOSECONDS)) return false
+    suspend fun <T : Any> dispatchBefore(latestStart: Long, dispatch: () -> T?): T? {
+        var locked = false
         try {
-            while (true) {
-                val now = System.nanoTime()
-                val remaining = budget - (now - started)
-                if (remaining <= 0) return false
-                val wait = lastDispatch?.let { interval - (now - it) } ?: 0L
-                if (wait <= 0) {
-                    lastDispatch = now
-                    return true
+            val ready = withTimeoutOrNull(latestStart - System.currentTimeMillis()) {
+                mutex.lock()
+                locked = true
+                val wait = lastDispatch?.let { interval - (System.nanoTime() - it) } ?: 0L
+                if (wait > 0) {
+                    suspendCancellableCoroutine { continuation ->
+                        val wake = scheduler.schedule({ continuation.resume(Unit) }, wait, NANOSECONDS)
+                        continuation.invokeOnCancellation { wake.cancel(false) }
+                    }
                 }
-                TimeUnit.NANOSECONDS.sleep(minOf(wait, remaining))
+                true
             }
-        } finally { lock.unlock() }
+            if (ready != true || System.currentTimeMillis() >= latestStart) return null
+            currentCoroutineContext().ensureActive()
+            val result = dispatch() ?: return null
+            lastDispatch = System.nanoTime()
+            return result
+        } finally {
+            if (locked) mutex.unlock()
+        }
     }
 }
