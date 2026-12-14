@@ -4,10 +4,12 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
+import jakarta.annotation.PreDestroy
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.env.Environment
+import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
@@ -16,13 +18,29 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.*
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
 
 
 @Configuration
-class PaymentAccountsConfig {
+class PaymentAccountsConfig(@Value("\${payment.http.workers}") workers: Int) {
     companion object {
-        private val javaClient = HttpClient.newBuilder().build()
         private val mapper = ObjectMapper().registerKotlinModule().registerModules(JavaTimeModule())
+    }
+
+    private val httpExecutor = Executors.newFixedThreadPool(workers, NamedThreadFactory("payment-http"))
+    private val scheduler = ScheduledThreadPoolExecutor(1, NamedThreadFactory("payment-provider-scheduler")).apply {
+        removeOnCancelPolicy = true
+    }
+    private val javaClient = HttpClient.newBuilder()
+        .version(HttpClient.Version.HTTP_1_1)
+        .executor(httpExecutor)
+        .build()
+
+    @PreDestroy
+    fun shutdown() {
+        scheduler.shutdownNow()
+        httpExecutor.shutdown()
     }
 
     @Value("\${payment.hostPort}")
@@ -74,6 +92,8 @@ class PaymentAccountsConfig {
                     maxAttempts,
                     retryDelayMillis,
                     resultPersistenceReserveMillis,
+                    javaClient,
+                    scheduler,
                     providerTimeoutCapMillis = timeoutCapMillis,
                     localTimeoutRetry = timeoutCapMillis > 0 && environment.getProperty(
                         "payment.provider.local-timeout-retry", Boolean::class.java, false

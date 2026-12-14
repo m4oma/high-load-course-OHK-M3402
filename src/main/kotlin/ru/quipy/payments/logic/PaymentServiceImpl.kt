@@ -10,11 +10,9 @@ class PaymentSystemImpl(
 ) : PaymentService {
     override fun admissionRate(): Int = paymentAccounts.minOf { it.ratePerSecond() }
 
-    override fun workerCount(): Int = paymentAccounts.minOf { it.parallelCapacity() }.coerceAtLeast(1)
-
     override fun latestStart(deadline: Long): Long = paymentAccounts.minOf { it.latestStart(deadline) }
 
-    override fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+    override suspend fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         for (account in paymentAccounts) {
             account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline)
         }
